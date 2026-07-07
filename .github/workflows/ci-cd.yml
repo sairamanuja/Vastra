@@ -1,0 +1,225 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vastra-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    name: Validate applications
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [backend, admin, frontend]
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        if: matrix.app == 'backend'
+        run: npm run prisma:generate
+
+      - name: Check backend entry points
+        if: matrix.app == 'backend'
+        run: |
+          node --check app.js
+          node --check worker.js
+
+      - name: Lint frontend applications
+        if: matrix.app != 'backend'
+        run: npm run lint
+
+      - name: Build frontend applications
+        if: matrix.app != 'backend'
+        env:
+          VITE_BACKEND_URL: ''
+          VITE_FIREBASE_API_KEY: ci-placeholder
+          VITE_FIREBASE_AUTH_DOMAIN: ci-placeholder.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: ci-placeholder
+          VITE_FIREBASE_APP_ID: 1:123:web:ci-placeholder
+          VITE_FIREBASE_MESSAGING_SENDER_ID: '123'
+          VITE_FIREBASE_STORAGE_BUCKET: ci-placeholder.appspot.com
+          VITE_FIREBASE_MEASUREMENT_ID: G-CIPLACEHOLDER
+        run: npm run build
+
+  terraform:
+    name: Validate infrastructure
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.0
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive
+
+      - name: Initialize providers without remote state
+        run: terraform init -backend=false
+
+      - name: Validate configuration
+        run: terraform validate
+
+  deploy:
+    name: Deploy production
+    needs: [quality, terraform]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: production
+    concurrency:
+      group: vastra-production-deploy
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      API_SERVICE: ${{ vars.API_SERVICE }}
+      WORKER_SERVICE: ${{ vars.WORKER_SERVICE }}
+      API_ECR_REPOSITORY: ${{ vars.API_ECR_REPOSITORY }}
+      WORKER_ECR_REPOSITORY: ${{ vars.WORKER_ECR_REPOSITORY }}
+      CUSTOMER_BUCKET: ${{ vars.CUSTOMER_BUCKET }}
+      ADMIN_BUCKET: ${{ vars.ADMIN_BUCKET }}
+      CUSTOMER_DISTRIBUTION_ID: ${{ vars.CUSTOMER_DISTRIBUTION_ID }}
+      ADMIN_DISTRIBUTION_ID: ${{ vars.ADMIN_DISTRIBUTION_ID }}
+      VITE_BACKEND_URL: ''
+      VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+      VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+      VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
+      VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+      VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+      VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET }}
+      VITE_FIREBASE_MEASUREMENT_ID: ${{ vars.VITE_FIREBASE_MEASUREMENT_ID }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Verify deployment configuration
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          required=(
+            AWS_DEPLOY_ROLE_ARN AWS_REGION ECS_CLUSTER API_SERVICE WORKER_SERVICE
+            API_ECR_REPOSITORY WORKER_ECR_REPOSITORY CUSTOMER_BUCKET ADMIN_BUCKET
+            CUSTOMER_DISTRIBUTION_ID ADMIN_DISTRIBUTION_ID VITE_FIREBASE_API_KEY
+            VITE_FIREBASE_AUTH_DOMAIN VITE_FIREBASE_PROJECT_ID VITE_FIREBASE_APP_ID
+            VITE_FIREBASE_MESSAGING_SENDER_ID VITE_FIREBASE_STORAGE_BUCKET
+          )
+          for name in "${required[@]}"; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing GitHub Actions variable: $name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Configure AWS credentials through OIDC
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and publish API image
+        uses: docker/build-push-action@v7
+        with:
+          context: backend
+          file: backend/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.API_ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ vars.API_ECR_REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and publish worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: backend
+          file: backend/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.WORKER_ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ vars.WORKER_ECR_REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy API and worker services
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$API_SERVICE" --force-new-deployment >/dev/null
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$WORKER_SERVICE" --force-new-deployment >/dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$API_SERVICE" "$WORKER_SERVICE"
+
+      - name: Set up Node.js for static builds
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            admin/package-lock.json
+            frontend/package-lock.json
+
+      - name: Build customer storefront
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build admin console
+        working-directory: admin
+        run: |
+          npm ci
+          npm run build
+
+      - name: Publish customer storefront
+        run: |
+          aws s3 sync frontend/dist "s3://$CUSTOMER_BUCKET" --delete --exclude index.html --cache-control 'public,max-age=31536000,immutable'
+          aws s3 cp frontend/dist/index.html "s3://$CUSTOMER_BUCKET/index.html" --cache-control 'no-cache,no-store,must-revalidate'
+          aws cloudfront create-invalidation --distribution-id "$CUSTOMER_DISTRIBUTION_ID" --paths '/*' >/dev/null
+
+      - name: Publish admin console
+        run: |
+          aws s3 sync admin/dist "s3://$ADMIN_BUCKET" --delete --exclude index.html --cache-control 'public,max-age=31536000,immutable'
+          aws s3 cp admin/dist/index.html "s3://$ADMIN_BUCKET/index.html" --cache-control 'no-cache,no-store,must-revalidate'
+          aws cloudfront create-invalidation --distribution-id "$ADMIN_DISTRIBUTION_ID" --paths '/*' >/dev/null
