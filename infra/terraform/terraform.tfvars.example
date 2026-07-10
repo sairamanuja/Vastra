@@ -1,0 +1,50 @@
+project_name = "vastra"
+environment  = "prod"
+aws_region   = "ap-south-1"
+
+# Cost/HA knobs
+az_count           = 2
+single_nat_gateway = false
+
+# This account currently blocks RDS Proxy on the free plan.
+# Set true after upgrading the AWS account plan.
+enable_rds_proxy = false
+
+# This account currently blocks Aurora unless an AWS-only Express flag is used,
+# so standard RDS PostgreSQL is the default. Set true after upgrading.
+use_aurora = false
+
+# This account's current free-plan restriction only accepts one day.
+db_backup_retention_period = 1
+
+# Container images.
+# First apply can create ECR repos, then push images and set these to immutable tags.
+deploy_ecs_services = false
+# api_image    = "310859635589.dkr.ecr.ap-south-1.amazonaws.com/vastra-prod-api:2026-07-10"
+# worker_image = "310859635589.dkr.ecr.ap-south-1.amazonaws.com/vastra-prod-worker:2026-07-10"
+
+# Application/admin secrets. These values go to Secrets Manager.
+admin_email         = "admin@example.com"
+admin_password      = ""
+admin_google_emails = ""
+
+# Payment secrets.
+razorpay_key_id     = "rzp_test_replace"
+razorpay_key_secret = "replace-this"
+
+# Firebase server-side verification config.
+firebase_project_id   = "ecommerce-c1938"
+firebase_client_email = ""
+firebase_private_key  = ""
+
+# Temporary until the backend upload path is migrated fully from Cloudinary to S3.
+cloudinary_cloud_name = ""
+cloudinary_api_key    = ""
+cloudinary_api_secret = ""
+
+# Optional SES identities.
+# ses_domain_identity = "vastra.example.com"
+# ses_email_identity  = "orders@vastra.example.com"
+
+# Optional alarm notification email. SNS will send a confirmation email.
+# alarm_email = "ops@vastra.example.com"
